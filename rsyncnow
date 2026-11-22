@@ -1,7 +1,12 @@
 #!/usr/bin/env ruby
-# frozen_string_literals: true
+# frozen_string_literal: true
 require 'getoptlong'
 require 'open3'
+
+# (Queue#pop with a timeout is used)
+if Gem::Version.new(RUBY_VERSION)< Gem::Version.new('3.2')
+  abort "#{$0} requires Ruby 3.2 or newer (this is Ruby #{RUBY_VERSION})"
+end
 
 #######################################################################
 # Usage/help and examples:
@@ -15,13 +20,13 @@ OPTIONS:
                        time. Each one processes one SRC path at a time. If not
                        specified, defaults to the number of SRC paths
   -s, --syncers 1    - Nr. of respawning rsync sync/copy processes, per finder
-  -b, --batchsize 5  - Number of files to queue before starting a sync
+  -b, --batchsize 5  - Nr. of files to collect in a batch before running syncers
   -q, --queuesize 50 - Max number of paths to queue for sync. If not specified,
-                       defaults to batchsize * 10. Rsync find processes get
+                       defaults to batchsize * 10. Finder processes get
                        automatically paused when their queue goes above this
                        limit and are resumed when queue falls below threshold
   -t, --timeout 5.0  - After timeout seconds, run rsync sync/copy process even
-                       if batch wasn't full
+                       if a batch isn't full
   -d, --delete       - Delete files from DST which don't exist in SRC (same
                        as rsync option --delete)
   -R, --relative     - Sync SRC paths with their full names, instead of just
@@ -49,6 +54,12 @@ SYNC OPTIONS:
     NOTE: options -lptgoD are used explicitly instead just specifying -a
     because -a also includes option -r which should not be present. Recursion
     is controlled via FIND OPTIONS (where it is enabled/implied by -a)
+
+OPENRSYNC (the rsync of macOS):
+  Default FIND OPTIONS are: -a --rsh=ssh
+  Default SYNC OPTIONS are: -lptgoD --rsh=ssh
+    NOTE: options `-r --from0 --include-from=- --exclude=*` are always added
+    automatically, and --files-from is not used.
 END
 end
 
@@ -63,8 +74,9 @@ EXAMPLES:
 # and syncing the actual files with rsync options -lptgoD0e=ssh --files-from=-)
 rsyncnow -v /source/dir /target/dir
 
-# Finding files to sync based on file size only, without full checksum:
-rsyncnow -v /source/dir /target/dir -- -ae=ssh --size-only
+# Finding files with size differences only, without full checksum (--size-only), and
+# syncing them by copying, without using rsync's delta algorithm (-W):
+rsyncnow -v /source/dir /target/dir -- -ae=ssh --size-only -- -lptgoD0e=ssh --files-from=- -W
 END
 end
 
@@ -82,10 +94,11 @@ $C= {
   relative: false,
   verbose: false,
   sources: [],
-  find_options: %w/-ae=ssh/,
+  # (Default options are set later, when the kind of rsync is known)
+  find_options: nil,
   # Options that are always added to rsync find processes
   find_options_always: ['--dry-run', '--no-relative', '--out-format=%i %n'],
-  sync_options: %w/-lptgoD0e=ssh --files-from=-/,
+  sync_options: nil,
   # Runtime variables (mostly accessed while holding a mutex):
   runtime: {
     status: 0,
@@ -219,8 +232,45 @@ end
   abort "Value of option --#{name} must be greater than 0" unless $C[name]> 0
 end
 
-unless system $C[:rsync], '--version', out: File::NULL, err: File::NULL
+version= begin
+  IO.popen([$C[:rsync], '--version'], err: [:child, :out], &:read)
+rescue SystemCallError
+end
+unless version and $?.success?
   abort "Can't run rsync (#{$C[:rsync]})"
+end
+
+# Openrsync (which is the rsync of macOS) differs from rsync in some ways
+$C[:openrsync]= version.include? 'openrsync'
+
+# Versions of rsync before 3.0.0 print the changes in a different format
+if !$C[:openrsync] and version=~ /version (\d+)\.(\d+\.\d+)/ and $1.to_i< 3
+  abort "Rsync 3.0.0 or newer is required (#{$C[:rsync]} is version #{$1}.#{$2})"
+end
+
+# Default options (openrsync doesn't understand "-e=ssh")
+$C[:find_options]||= $C[:openrsync] ? %w/-a --rsh=ssh/ : %w/-ae=ssh/
+$C[:sync_options]||= $C[:openrsync] ? %w/-lptgoD --rsh=ssh/ : %w/-lptgoD0e=ssh --files-from=-/
+
+# Number of characters which describe the changes of an item in the output
+# of finder (format "%i"), after the first two characters
+ITEM_SIZE= $C[:openrsync] ? 7 : 9
+
+# Format of the lines which finder prints for items to sync, and for paths
+# to delete (those don't start with "*" if openrsync is used with rsync daemon)
+ITEM= $C[:openrsync] ?
+  /\A(?:[<>ch.]([fdLDS]).{7}|\*?deleting) (.+)\z/mn :
+  /\A(?:[<>ch.]([fdLDS]).{9}|\*deleting  ) (.+)\z/mn
+
+# Returns the options without --files-from (which can be specified either
+# as "--files-from=FILE" or as "--files-from FILE")
+def without_files_from options
+  options= options.dup
+  while i= options.index {|a| a.start_with? '--files-from' }
+    options.delete_at i+ 1 if options[i]== '--files-from'
+    options.delete_at i
+  end
+  options
 end
 
 # Syncers always read the paths to sync from STDIN, separated with "\0"
@@ -239,21 +289,33 @@ end
 
 if $C[:delete]
   $C[:find_options_always].push '--delete'
+  # Openrsync prints the paths to delete from or to rsync daemon only if it
+  # is verbose
+  $C[:find_options_always].push '-v' if $C[:openrsync]
   # Files in SRC must be able to replace non-empty directories in DST
   $C[:sync_options].push '--force'
-  # Options for rsync processes which delete files. Those processes run
-  # with the same SRC and DST as finders. Filter rules for the paths to
-  # delete are read from STDIN, and all other paths are excluded. Also,
-  # no files are created or updated, so that nothing is done except deleting.
-  $C[:delete_options]= $C[:sync_options].reject {|a| a.start_with? '--files-from' }+
-    ['-r', '--delete', '--from0', '--filter=. -', '--exclude=*', '--existing', '--ignore-existing']
-  $C[:delete_options].push '--relative' if $C[:relative]
 end
 
+# Options which all rsync processes other than finders have in common
+$C[:base_options]= without_files_from $C[:sync_options]
+
+# Options for rsync processes which run with the same SRC and DST as finders.
+# Filter rules for the paths to process are read from STDIN (separated with
+# "\0"), and all other paths are excluded. Openrsync can't read the rules
+# with all of their features (--filter) if SRC is remote, but it can read
+# the paths to include.
+$C[:filter_options]= $C[:base_options]+
+  ['-r', $C[:openrsync] ? '--include-from=-' : '--filter=. -', '--exclude=*']
+$C[:filter_options].push '--relative' if $C[:relative]
+
+# Options for rsync processes which delete files. No files are created or
+# updated, so that nothing is done except deleting.
+$C[:delete_options]= $C[:filter_options]+ ['--delete', '--existing', '--ignore-existing']
+
 # Options for rsync process which syncs the attributes of source directory
-# itself (and nothing else) if its contents are synced, as with "SRC/"
-$C[:top_options]= $C[:sync_options].reject {|a| a.start_with? '--files-from' }+
-  ['--dirs', '--exclude=*']
+# itself (and nothing else) if its contents are synced, as with "SRC/".
+# (Openrsync syncs the modification time only if it is recursive.)
+$C[:top_options]= $C[:base_options]+ [$C[:openrsync] ? '-r' : '--dirs', '--exclude=*']
 $C[:top_options].push '--relative' if $C[:relative]
 
 def v msg; $C[:verbose] and puts msg end
@@ -289,21 +351,23 @@ def split_source source
 
   if $C[:relative]
     root, marker, name= path.partition '/./'
-    if marker.empty?
-      root, name= (path.start_with?('/') ? '/' : './'), path
+    # (Openrsync doesn't give any special meaning to "/./")
+    if marker.empty? or $C[:openrsync]
+      root, name= (path.start_with?('/') ? '/' : './'), path.gsub('/./', '/')
     else
       root+= '/'
     end
     name= name.sub(%r{\A(\./|/)+}, '').chomp '/'
     name= '' if name== '.'
   else
-    dir, _, name= path.rpartition '/'
+    dir, slash, name= path.rpartition '/'
     if name.empty?
       root, name= path, nil
     elsif name== '.' or name== '..'
       root, name= path+ '/', nil
     else
-      root= dir.empty? ? './' : dir+ '/'
+      # (Path directly in the root directory, like "/data", has an empty dir)
+      root= slash.empty? ? './' : dir+ '/'
     end
   end
 
@@ -315,6 +379,17 @@ def split_source source
   else
     [prefix+ root, name&.b, '']
   end
+end
+
+# Returns the path of rsync source as it was specified, without the host
+# and the module of rsync daemon (in which the path is relative)
+def source_path source
+  case source
+    when %r{\Arsync://[^/]+/[^/]*/*(.*)\z}m, %r{\A#{RSYNC_HOST}::[^/]*/*(.*)\z}m, %r{\A#{RSYNC_HOST}:(.*)\z}m
+      $1
+    else
+      source
+  end.b
 end
 
 # Returns DST for syncer. It always needs to be treated as a directory,
@@ -334,12 +409,12 @@ end
 # Returns nil for all other lines (messages etc.)
 def parse_line l
   l= l.b.chomp "\n"
-  return unless l=~ /\A(?:[<>ch.]([fdLDS]).{9}|(\*)deleting  ) (.+)\z/mn
+  return unless l=~ ITEM
   # Items without any changes are printed if finder is more verbose (-ii)
-  return if l.start_with? '.' and l[2, 9].strip.empty?
-  type= $1|| $2
+  return if l.start_with? '.' and l[2, ITEM_SIZE].strip.empty?
+  type= $1|| '*'
   # Undo rsync's escaping of unprintable characters (e.g. newline is \#012)
-  path= $3.gsub(/\\#(\d{3})/n) { $1.oct.chr }
+  path= $2.gsub(/\\#(\d{3})/n) { $1.oct.chr }
 
   # In relative mode, absolute local paths are printed with the leading "/"
   if $C[:relative]
@@ -358,24 +433,43 @@ def parse_line l
   [type, path.chomp('/')]
 end
 
-# Returns rsync filter rules for deleting the path from DST, separated with
-# "\0". Parent directories of the path need to be sent by the sending side
-# (rule "S") so that rsync looks into them in DST, and the path itself
-# needs to be included (rule "+"; with its contents if it is a directory).
-# As everything else is excluded, nothing else can get deleted.
-def delete_rules path
+# Returns rsync filter rules for syncing the path (a directory if it ends
+# with "/"), or for deleting it from DST. Rules are separated with "\0".
+# The path itself needs to be included (rule "+"; with its contents if a
+# directory is deleted), and so do its parent directories, so that rsync
+# looks into them. As everything else is excluded, nothing else can get
+# synced or deleted.
+#
+# When deleting, it is enough that parent directories are sent by the
+# sending side (rule "S"), so that the receiving side never deletes them.
+#
+# For openrsync, the rules are just the paths to include (see the options).
+# If SRC itself is a file, openrsync also applies the rules to its path as
+# it was specified, so that path can be given as well. A path in the home
+# directory ("~/") is specified without its beginning, which isn't known.
+def filter_rules path, delete= false, specified= nil
   # Wildcards need to be escaped. But backslash is a regular character
   # in patterns which don't contain any wildcards.
-  pattern= lambda {|path, suffix|
-    path= path.gsub(/[\\*?\[]/n) { '\\'+ $& } if (path+ suffix)=~ /[*?\[]/n
-    '/'+ path+ suffix
+  pattern= lambda {|path, suffix, prefix= '/'|
+    path= path.gsub(/[\\*?\[]/n) { '\\'+ $& } if (prefix+ path+ suffix)=~ /[*?\[]/n
+    prefix+ path+ suffix
   }
 
   dirs= path.chomp('/').split '/'
   dirs.pop
-  rules= dirs.each_index.map {|i| 'S '+ pattern.(dirs[0..i].join('/'), '/') }
-  rules<< '+ '+ (path.end_with?('/') ? pattern.(path, '***') : pattern.(path, ''))
-  rules.join "\0"
+  include, parent= $C[:openrsync] ? ['', ''] : ['+ ', delete ? 'S ' : '+ ']
+  rules= dirs.each_index.map {|i| parent+ pattern.(dirs[0..i].join('/'), '/') }
+  rules<< include+ pattern.(path, (delete and path.end_with?('/')) ? '***' : '')
+  if specified
+    rules<< (specified.start_with?('~/') ? pattern.(specified[2..], '', '**/') : pattern.(specified, ''))
+  end
+  rules.uniq.join "\0"
+end
+
+# Returns the current time in seconds, which isn't affected by changes of
+# the system time
+def now
+  Process.clock_gettime Process::CLOCK_MONOTONIC
 end
 
 # Remembers exit status of the first rsync process that failed. That
@@ -423,23 +517,53 @@ class Finder
   def initialize cmd, args, sources, dest
     # Sources are taken from the queue which is shared by all finders
     while source= sources.pop
-      queue= Queue.new
+      queue= SizedQueue.new $C[:queuesize]
       queues= [queue]
       threads= []
       root, name, prefix= split_source source
+      # Path of SRC as it was specified (in relative mode), or the directory
+      # which SRC is in (unless contents of SRC are synced)
+      specified= source_path source
+      if $C[:relative]
+        specified= specified.gsub('/./', '/').sub(%r{\A(\./)+}, '')
+      else
+        specified= name ? specified.rpartition('/')[0, 2].join : nil
+      end
       cmdline= [cmd, args, $C[:find_options_always], source, dest].flatten
       v "Starting finder: %s" % [cmdline]
       $C[:syncers].times do |i|
-        threads<< Thread.new { Syncer.new queue, $C[:rsync], $C[:sync_options], root, dir_dest(dest) }
+        threads<< Thread.new {
+          if $C[:openrsync]
+            # Openrsync doesn't sync everything if --files-from is used (e.g.
+            # attributes of directories). So its syncers get filter rules.
+            Syncer.new queue, $C[:rsync], $C[:filter_options], source, dir_dest(dest)
+          else
+            Syncer.new queue, $C[:rsync], $C[:sync_options], root, dir_dest(dest)
+          end
+        }
       end
       if $C[:delete]
         # Paths to delete have a separate queue, and a syncer which deletes them
-        queues<< deletes= Queue.new
+        queues<< deletes= SizedQueue.new($C[:queuesize])
         threads<< Thread.new { Syncer.new deletes, $C[:rsync], $C[:delete_options], source, dest }
       end
 
       Open3.popen2(*cmdline) {|i,o,t|
         $children[t.pid]= true
+
+        # Adds an item to the queue. If the queue is full, finder is paused
+        # until syncers make room in it.
+        push= lambda {|q, item|
+          if q.size< q.max
+            q<< item
+          else
+            signal_finder t, 'STOP'
+            v 'Queue contains %d files, pausing finder while queue is being processed' % q.size
+            q<< item
+            signal_finder t, 'CONT'
+          end
+        }
+
         o.each_line do |l|
           type, path= parse_line l
 
@@ -448,27 +572,39 @@ class Finder
 
           if path
             if type== '*'
-              deletes<< delete_rules(path) if deletes
+              push.(deletes, filter_rules(path, true)) if deletes
             elsif type!= 'd' and path== name and $C[:sources].size== 1 and !$C[:relative]
               # A single file is synced by running rsync on it directly,
               # because in that case DST can also be the new name of the file
-              direct= [cmd, $C[:sync_options].reject {|a| a.start_with? '--files-from' }, source, dest].flatten
+              direct= [cmd, $C[:base_options], source, dest].flatten
               v "Running syncer for a single file: %s" % [direct]
-              run direct
+              first_alone { run direct }
+            elsif $C[:openrsync]
+              if $C[:relative]
+                # In relative mode finder also prints the parent directories
+                # of SRC. Then SRC is included as well, because openrsync
+                # warns if SRC is a file which is excluded.
+                if path== name or name.start_with? path+ '/'
+                  push.(queue, filter_rules(name, false, specified))
+                elsif type!= 'd' and specified=~ %r{\A[/~]}n and name=~ /[*?\[]/n
+                  # (This can be one of the files of SRC which is a remote
+                  # wildcard. Such files are specified with absolute paths.)
+                  push.(queue, filter_rules(path, false, '/'+ path))
+                else
+                  push.(queue, filter_rules(type== 'd' ? path+ '/' : path))
+                end
+              elsif type!= 'd' and specified and !path.include? '/'
+                # (This can be SRC itself, or one of the files of SRC which
+                # is a remote wildcard)
+                push.(queue, filter_rules(path, false, specified+ path))
+              else
+                push.(queue, filter_rules(type== 'd' ? path+ '/' : path))
+              end
             else
               # Rsync ignores the paths which start with "#" or ";" (as comments)
               path= './'+ path if prefix.empty? and path=~ /\A[#;]/n
-              queue<< prefix+ path
+              push.(queue, prefix+ path)
             end
-          end
-
-          if queues.any? {|q| q.size> $C[:queuesize] }
-            signal_finder t, 'STOP'
-            v 'Queue contains %d files, pausing finder while queue is being processed' % queues.sum(&:size)
-            while queues.any? {|q| q.size> $C[:queuesize] }
-              sleep $C[:timeout]
-            end
-            signal_finder t, 'CONT'
           end
         end
         $children.delete t.pid
@@ -483,20 +619,6 @@ class Finder
 end
 
 class Syncer
-  # Returns the next path from the queue. Returns nil if there is none after
-  # waiting for timeout seconds, or as soon as queue is closed and empty.
-  # (Timeout::timeout isn't used because a path could get lost in a timeout)
-  def pop queue
-    time= Time.now
-    begin
-      queue.pop true
-    rescue ThreadError
-      return if (queue.closed? and queue.empty?) or Time.now- time>= $C[:timeout]
-      sleep 0.01
-      retry
-    end
-  end
-
   def initialize queue, cmd, args, source, dest
     cmdline= [cmd, args, source, dest].flatten
     v "Starting syncer: %s" % [cmdline]
@@ -504,8 +626,12 @@ class Syncer
     done= false
     until done
       list= []
+      deadline= now+ $C[:timeout]
       $C[:batchsize].times do |i|
-        if path= pop(queue)
+        # (Returns nil after the timeout, or as soon as queue is closed and empty)
+        if path= queue.pop(timeout: [deadline- now, 0].max)
+          # Timeout applies to the whole batch, from when its first path arrives
+          deadline= now+ $C[:timeout] if list.empty?
           list.push path
         else
           # If queue is closed and empty, there is no need to wait for more paths
@@ -523,18 +649,18 @@ class Syncer
         end
         first_alone do
           read_io, write_io= IO.pipe
-          child= fork do
-            write_io.close
-            STDIN.reopen read_io
-            exec *cmdline
-          end
+          # (Unbuffered, so that only writing can fail if rsync has exited)
+          write_io.sync= true
+          child= spawn *cmdline, in: read_io
           $children[child]= true
           read_io.close
           begin
-            write_io.write list.join "\0"
-            write_io.close
+            # (Openrsync ignores the last item if it doesn't end with "\0")
+            write_io.write list.join("\0")+ "\0"
           rescue Errno::EPIPE
             # Rsync has exited without reading the paths; its exit status tells why
+          ensure
+            write_io.close
           end
           Process.wait child
           $children.delete child

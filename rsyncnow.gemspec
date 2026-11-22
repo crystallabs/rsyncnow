@@ -24,8 +24,10 @@ Gem::Specification.new do |s|
   s.bindir      = '.'
   s.executables = ['rsyncnow']
 
+  s.required_ruby_version = '>= 3.2'
+
   # Not a default gem since Ruby 3.4
   s.add_dependency 'getoptlong', '~> 0.1'
 
-  s.requirements << 'rsync'
+  s.requirements << 'rsync (3.0.0 or newer), or openrsync'
 end

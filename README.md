@@ -54,7 +54,8 @@ are synced, and the bandwidth allows it, one can run `rsyncnow` with more
 
 ## Usage instructions
 
-You need Ruby installed to run the script. Hopefully this is a trivial requirement.
+You need Ruby (3.2 or newer) and rsync (3.0.0 or newer, or openrsync which is the rsync
+of macOS) installed to run the script. Hopefully this is a trivial requirement.
 
 The script is a single file and can be run directly from a clone of this repository.
 It can also be installed as a gem, which is attached to every
@@ -107,6 +108,12 @@ SYNC OPTIONS:
     NOTE: options -lptgoD are used explicitly instead just specifying -a
     because -a also includes option -r which should not be present. Recursion
     is controlled via FIND OPTIONS (where it is enabled/implied by -a)
+
+OPENRSYNC (the rsync of macOS):
+  Default FIND OPTIONS are: -a --rsh=ssh
+  Default SYNC OPTIONS are: -lptgoD --rsh=ssh
+    NOTE: options `-r --from0 --include-from=- --exclude=*` are always added
+    automatically, and --files-from is not used.
 
 EXAMPLES:
 
@@ -166,6 +173,32 @@ for the differences in how it works.
 - Relative paths are used only if `rsyncnow` option `-R` is used (rsync option `-R`
 in `FIND OPTIONS` has no effect)
 
+## Openrsync
+
+Openrsync is the rsync of macOS (`rsync --version` prints `openrsync`). `rsyncnow`
+recognizes it and works with it, but in a different way, because openrsync doesn't
+sync everything when the list of files is given with `--files-from` (e.g. attributes
+of directories, or symbolic links without a target):
+
+- Syncers run with the same `SRC` and `DST` as finders, and are given the paths to
+sync as filter rules (`--include-from`), while everything else is excluded. They
+don't build an index of all files either, but each one reads the directories which
+contain the files of its batch. So syncing is slower than with rsync if those
+directories have a huge number of files.
+- Default options are `-a --rsh=ssh` for finders and `-lptgoD --rsh=ssh` for syncers,
+because openrsync doesn't understand `-e=ssh`.
+
+Known differences from openrsync itself:
+
+- If contents of multiple directories are synced into `DST` (`rsyncnow a/ b/ dst`),
+`DST` gets the attributes of the first one (openrsync uses an unspecified one).
+- Openrsync doesn't report all changes if `SRC` is an rsync daemon: files of which
+only the attributes (e.g. permissions) have changed are not found, and so not synced.
+- If `SRC` is a remote wildcard (`host:dir/*`), openrsync prints a warning ("skipping
+excluded file") for every file which matches it but isn't a part of the batch.
+
+Also, openrsync doesn't give any special meaning to `/./` in `SRC` (see below).
+
 ## Relative paths
 
 With option `-R` (`--relative`), full paths specified as `SRC` are created in `DST`,
@@ -202,10 +235,19 @@ not to the whole run.
 test/run.sh
 ```
 
-Tests which need `ssh localhost` to work without a password are skipped if it doesn't.
+Tests of remote sources and destinations use `ssh localhost` if it works without a
+password. Otherwise they use a stand-in for ssh, which runs the commands locally.
 Run `test/run.sh -h` for more information.
 
-The tests also run in GitHub Actions on every push and pull request.
+The rsync to test with can be chosen, e.g. for testing with openrsync on macOS where
+another rsync is installed too:
+
+```
+RSYNCNOW_TEST_RSYNC=/usr/bin/rsync test/run.sh
+```
+
+The tests also run in GitHub Actions on every push and pull request, both with
+rsync (on Linux) and with openrsync (on macOS).
 
 ## Misc notes
 
