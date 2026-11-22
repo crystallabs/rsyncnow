@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ruby: ['3.1', ruby]
+        ruby: ['3.2', ruby]
     steps:
       - uses: actions/checkout@v7
 
@@ -45,9 +45,27 @@ jobs:
       - name: Run tests
         run: test/run.sh
 
+  # The rsync of macOS is openrsync, which rsyncnow uses in a different way
+  test-openrsync:
+    name: Tests (openrsync on macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ruby
+
+      - name: Make sure that rsync is openrsync
+        run: rsync --version | grep openrsync
+
+      # (There is no ssh to localhost here, so the tests use their stand-in)
+      - name: Run tests
+        run: test/run.sh
+
   gem:
     name: Gem
-    needs: test
+    needs: [test, test-openrsync]
     runs-on: ubuntu-latest
     permissions:
       contents: write # For attaching the gem to a release
