@@ -14,8 +14,9 @@
 #
 # Groups:
 #   local   - Local sources and destinations
-#   ssh     - Remote sources and destinations, using ssh to localhost. Skipped
-#             if `ssh localhost` doesn't work without a password or a prompt.
+#   ssh     - Remote sources and destinations, using ssh to localhost. If
+#             `ssh localhost` doesn't work without a password or a prompt,
+#             a stand-in for ssh is used, which runs the commands locally.
 #             A temporary directory is created in $HOME for these tests.
 #   daemon  - Rsync daemon sources and destinations. A daemon is started on
 #             127.0.0.1 for these tests. Skipped if it can't be started.
@@ -23,14 +24,26 @@
 #
 # Environment variables:
 #   RSYNCNOW            - Script to test (default: ../rsyncnow)
+#   RSYNCNOW_TEST_RSYNC - Rsync to test with (default: rsync)
 #   RSYNCNOW_TEST_PORT  - Port for rsync daemon (default: 8873)
 #   RSYNCNOW_TEST_JOBS  - Number of tests to run in parallel (default: 8)
 #
-# Requirements: bash, GNU findutils and coreutils, procps, rsync, ruby
+# Requirements: bash, findutils, coreutils, procps (pgrep), rsync, ruby
 
 set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# Runs a command, and terminates it after $1 seconds (for systems without
+# the command timeout)
+command -v timeout > /dev/null || timeout() {
+  ruby -e '
+    pid= spawn *ARGV[1..]
+    Thread.new { sleep ARGV[0].to_f; Process.kill "TERM", pid }
+    Process.wait pid
+    exit $?.exitstatus|| 124
+  ' "$@"
+}
 export RSYNCNOW=${RSYNCNOW:-$HERE/../rsyncnow}
 export PORT=${RSYNCNOW_TEST_PORT:-8873}
 export USER=${USER:-$(id -un)}
@@ -254,6 +267,10 @@ G13|daemon|.|a/ rsync://localhost:$PORT/mod/{P}/b|$DX|
 G14|daemon|.|a rsync://localhost:$PORT/mod/{P}/b|$DX|
 G15|daemon|.|single/ rsync://localhost:$PORT/mod/{P}/nb|$DX|
 G16|daemon|.|rsync://localhost:$PORT/mod/{P}/a rsync://localhost:$PORT/mod/{P}/a2/ rsync://localhost:$PORT/mod/{P}/single b|-f 1 $DX|
+G17|daemon|.|rsync://localhost:$PORT/mod/{P}/a/file1 rsync://localhost:$PORT/mod/{P}/a2/other b|$DX|
+G18|daemon|.|rsync://localhost:$PORT/mod/{P}/a/file1 rsync://localhost:$PORT/mod/{P}/a/sub nb|$DX|
+G19|daemon|.|rsync://localhost:$PORT/mod/{P}/a/sub/file2 rsync://localhost:$PORT/mod/{P}/a2/other b|-R $DX|-R
+Y48|ssh|.|'localhost:{R}/a/*' b|-R|-R
 X30|daemon|.|rsync://localhost:$PORT/mod/{P}/a/ del|--delete $DX|--delete
 X31|daemon|.|a/ rsync://localhost:$PORT/mod/{P}/del|--delete $DX|--delete
 X32|daemon|.|rsync://localhost:$PORT/mod/{P}/a named|--delete $DX|--delete
@@ -268,6 +285,16 @@ Y65|daemon|.|localhost::mod/{P}/./a2 b|-R -- -a --port=$PORT -- -lptgoD0 --port=
 EOF
 }
 
+# Tests which are skipped with openrsync, because it differs from rsync:
+#   O06 O08 O09 T11 - If contents of multiple directories are synced, DST
+#                     gets the attributes of an unspecified one of them
+#                     (with rsync and rsyncnow, of the first one)
+#   X30 X32         - Changes of attributes alone aren't found in the files
+#                     from rsync daemon
+#   R10 Y48         - Files which match a remote wildcard cause a warning in
+#                     every sync process which doesn't sync them
+OPENRSYNC_SKIP=" O06 O08 O09 T11 X30 X32 R10 Y48 "
+
 #######################################################################
 # Functions:
 
@@ -281,7 +308,8 @@ setup() {
   ln -s f $r/lnk/l; ln -s d $r/lnk/dl; ln -s nowhere $r/lnk/dang
   ln -s a $r/adir
   for f in "x -> y" " lead" "trail " $'new\nline' "ünï" $'latin\351' 'back\slash' 'lit\#012x' "-dash" 'star*' 'q?' $'tab\tbed' '#hash' ';semi' ' ' '~tilde' '\$dollar' '"quote' "it's"; do
-    echo o > "$r/odd/$f"
+    # (Not every file system allows all of these names)
+    { echo o > "$r/odd/$f"; } 2> /dev/null
   done
   echo old-and-much-longer > $r/stale/file1; echo e > $r/stale/extra
   cp -a $r/a/. $r/synced/
@@ -295,7 +323,7 @@ setup() {
   echo x > $r/named/a/gone; echo x > $r/named/a/gonedir/f; echo x > $r/named/a/sub/gone3; echo x > $r/named/stay
   cp -a "$r/odd/q?" "$r/odd/x -> y" "$r/odd/back\slash" $r/delodd/
   for f in 'g*ne' 'g?ne' '[g]one' 'back\gone' 'b\s*' 'lit\#012gone' $'new\ngone' ' gone' 'gone ' 'gonè' $'gon\351' 'gone -> x' '-gone' 'gonedir/g*' '#gone' ';gone' '+ gone' '- gone' '~gone'; do
-    echo x > "$r/delodd/$f"
+    { echo x > "$r/delodd/$f"; } 2> /dev/null
   done
 
   # A file which replaces a directory, and a directory which replaces a file
@@ -305,10 +333,10 @@ setup() {
   # Various permissions and modification times, to see if they get synced
   chmod 750 $r/a $r/odd; chmod 711 $r/a/sub; chmod 700 $r/a2 $r/lnk/d; chmod 640 $r/a/file1; chmod 600 $r/a2/other
   chmod 770 $r/single $r/rep; chmod 705 $r/empty "$r/sp ace"; chmod 751 $r/lnk
-  find $r -mindepth 1 -exec touch -h -d '2020-01-02 03:04:05' {} +
-  touch -d '2011-01-01' $r/a $r/synced $r/del $r/named/a; touch -d '2012-02-02' $r/a2; touch -d '2013-03-03' $r/a/sub $r/synced/sub $r/del/sub $r/named/a/sub
-  touch -d '2014-04-04' $r/a/file1 $r/synced/file1 $r/del/file1 $r/named/a/file1; touch -d '2015-05-05' $r/odd $r/lnk $r/single $r/empty $r/rep
-  touch -h -d '2016-06-06' $r/lnk/l $r/adir
+  find $r -mindepth 1 -exec touch -h -t 202001020304.05 {} +
+  touch -t 201101010000 $r/a $r/synced $r/del $r/named/a; touch -t 201202020000 $r/a2; touch -t 201303030000 $r/a/sub $r/synced/sub $r/del/sub $r/named/a/sub
+  touch -t 201404040000 $r/a/file1 $r/synced/file1 $r/del/file1 $r/named/a/file1; touch -t 201505050000 $r/odd $r/lnk $r/single $r/empty $r/rep
+  touch -h -t 201606060000 $r/lnk/l $r/adir
 }
 
 # Prints the list of everything in directory $1, with permissions,
@@ -347,7 +375,8 @@ run_test() {
     fi
     echo $? > $W/m/$n/$mode.rc
     # With option -R and absolute SRC, $root is also a part of paths in DST
-    tree $root | sed "s#${root#/}#{R}#g" > $W/m/$n/$mode.tree
+    # (and so is {P} if "/./" has no special meaning, as with openrsync)
+    tree $root | sed "s#${root#/}#{R}#g; s#/$n/$mode\\([/\"]\\)#/{P}\\1#g" > $W/m/$n/$mode.tree
   done
 }
 
@@ -359,7 +388,8 @@ report_test() {
   cmp -s $W/m/$n/now.tree $W/m/$n/ref.tree || ok=0
   [ $nrc = $rrc ] || ok=0
   # If rsync has succeeded, rsyncnow must not print any errors either
-  [ $rrc != 0 ] || ! grep -qE '^rsync:|[Ee]rror|warning' $W/m/$n/now.log || ok=0
+  # (Openrsync warns if it can't connect to the first address of localhost)
+  [ $rrc != 0 ] || ! grep -v 'warning: connect refused' $W/m/$n/now.log | grep -qE '^rsync:|[Ee]rror|warning' || ok=0
 
   [ "$cwd" = . ] || args="$args (in $cwd)"
   if [ $ok = 1 ]; then
@@ -376,6 +406,16 @@ report_test() {
 # Prints the result of an extra test: name, description, status (0 = ok)
 report_extra() {
   if [ $3 = 0 ]; then echo "ok    $1  $2"; else echo "FAIL  $1  $2"; return 1; fi
+}
+
+# Prints permissions and modification date of $1
+attrs() {
+  ruby -e 's= File.stat ARGV[0]; puts "%o %s" % [s.mode& 07777, s.mtime.strftime("%Y-%m-%d")]' "$1"
+}
+
+# Returns 0 if tests are run with openrsync
+openrsync() {
+  rsync --version | grep -q openrsync
 }
 
 # Prints what is left to sync from $1 to $2
@@ -396,7 +436,7 @@ big_tree() {
     for f in $(seq 1 40); do echo "$d-$f" > src/d$d/f$f; done
     echo x > src/d$d/n1/n2/deep; ln -s f1 src/d$d/lnk
     chmod 750 src/d$d/n1; chmod 600 src/d$d/f1
-    touch -d '2020-01-02 03:04:05' src/d$d src/d$d/f2 src/d$d/n1/n2
+    touch -t 202001020304.05 src/d$d src/d$d/f2 src/d$d/n1/n2
   done
   mkdir src/emptydir
 }
@@ -432,7 +472,10 @@ E05() {
   mkdir -p v; echo 1 > v/file
   ruby $RSYNCNOW -v -t 0.2 v/ dst5 > E05.log 2>&1 && grep -q 'Starting finder' E05.log && grep -q '^file$' E05.log || return 1
   echo x > dst5/gone
-  ruby $RSYNCNOW -v -R --delete -t 0.2 v/./ dst5 > E05.log 2>&1 && grep -q '^deleting gone$' E05.log && ! grep -q "rsyncnow:" E05.log
+  # (Openrsync doesn't give any special meaning to "/./")
+  if openrsync; then set -- v/; else set -- -R v/./; fi
+  ruby $RSYNCNOW -v --delete -t 0.2 "$@" dst5 > E05.log 2>&1 && grep -q '^deleting gone$' E05.log && ! grep -q "rsyncnow:" E05.log &&
+    [ ! -e dst5/gone ]
 }
 
 # Exit status is the one of rsync if finder fails...
@@ -442,8 +485,10 @@ E06() {
 
 # ... and if syncer fails (DST can't be created)
 E07() {
-  mkdir -p v; echo 1 > v/file
-  ruby $RSYNCNOW -t 0.2 v/ nope/x/y > E07.log 2>&1; [ $? = 11 ]
+  local rc
+  mkdir -p v7; echo 1 > v7/file
+  rsync -a v7/ v7/file/x > E07.log 2>&1; rc=$?
+  ruby $RSYNCNOW -t 0.2 v7/ v7/file/x >> E07.log 2>&1; [ $? = $rc ] && [ $rc != 0 ]
 }
 
 # Help and examples
@@ -512,14 +557,16 @@ E14() {
 # Deleting doesn't change the attributes of DST
 E15() {
   mkdir -p p/a/sub pdst/a/sub; echo 1 > p/a/sub/f; cp -a p/a/sub/f pdst/a/sub/; echo x > pdst/a/sub/gone
-  chmod 755 p; chmod 700 pdst; touch -d '2001-01-01' pdst
+  chmod 755 p; chmod 700 pdst; touch -t 200101010000 pdst
   ruby $RSYNCNOW -t 0.2 --delete p/a pdst > E15.log 2>&1 && [ ! -e pdst/a/sub/gone ] &&
-    [ "$(stat -c '%a %Y' pdst)" = "700 $(date -d 2001-01-01 +%s)" ]
+    [ "$(attrs pdst)" = "700 2001-01-01" ]
 }
 
 # With option -R, --delete is refused if sources which are relative to
 # different directories are synced into the same directory
 E16() {
+  # (Openrsync doesn't give any special meaning to "/./")
+  ! openrsync || return 0
   mkdir -p m1 m2 mdst; echo 1 > m1/a; echo 2 > m2/b; echo x > mdst/stay
   ruby $RSYNCNOW -t 0.2 -R --delete m1/./ m2/./ mdst > E16.log 2>&1
   [ $? = 1 ] && grep -q 'Option --delete' E16.log && [ "$(ls mdst)" = stay ]
@@ -538,9 +585,9 @@ E18() {
   for d in $(seq 1 30); do
     echo x > dst18/src/d$d/gone; mkdir -p dst18/src/d$d/n1/gonedir/deep; echo x > dst18/src/d$d/n1/gonedir/deep/f
   done
-  chmod 700 dst18; touch -d '2001-01-01' dst18
+  chmod 700 dst18; touch -t 200101010000 dst18
   ruby $RSYNCNOW -R -t 0.2 --delete -b 7 -q 20 src dst18 > E18.log 2>&1 && [ ! -s E18.log ] &&
-    [ -z "$(rsync -aniR --delete src dst18)" ] && [ "$(stat -c '%a %Y' dst18)" = "700 $(date -d 2001-01-01 +%s)" ]
+    [ -z "$(rsync -aniR --delete src dst18)" ] && [ "$(attrs dst18)" = "700 2001-01-01" ]
 }
 
 # Invalid arguments are reported, with exit status 1
@@ -557,11 +604,18 @@ E19() {
 }
 
 # If rsyncnow is terminated, rsync processes don't keep running (the
-# finder is paused at that moment, because its queue is full)
+# finder is paused at that moment, because its queue is full and the
+# syncer isn't done)
 E20() {
   local pid rc
   big_tree
-  ruby $RSYNCNOW -t 30 -q 5 -b 5 src/ dst20.$$ > E20.log 2>&1 & pid=$!
+  cat > slow-syncer <<EOF
+#!/bin/sh
+case " \$* " in *" --dry-run "*|*" --version "*) exec rsync "\$@" ;; esac
+exec sleep 20
+EOF
+  chmod +x slow-syncer
+  ruby $RSYNCNOW -r ./slow-syncer -t 30 -q 5 -b 5 src/ dst20.$$ > E20.log 2>&1 & pid=$!
   sleep 2; kill -TERM $pid; wait $pid; rc=$?
   sleep 0.5
   if pgrep -f "dst20\.$$" > /dev/null; then
@@ -577,6 +631,45 @@ E21() {
   ruby $RSYNCNOW -v -t 0.2 src/ dst21 -- -a -ii > E21.log 2>&1 && ! grep -q 'running syncer' E21.log
 }
 
+# A directory in the root directory as SRC (like "/data"). It is the one
+# which the work directory is in, with filters for syncing only src22.
+# (Only src22 is compared, because directories above it can change anytime.)
+E22() {
+  local dir=$(pwd -P)/src22 top part p= f=
+  mkdir -p src22/sub; echo 1 > src22/file; echo 22 > src22/sub/file2; chmod 750 src22/sub
+  top=/$(echo "$dir" | cut -d/ -f2)
+  for part in $(echo "${dir#/}" | tr / ' '); do p="$p/$part"; f="$f --include=$p/"; done
+  f="$f --include=$dir/*** --exclude=*"
+  rsync -a $f $top ref22 > E22.log 2>&1 || return 1
+  (cd / && ruby $RSYNCNOW -t 0.2 $top $dir/../now22 -- -a $f) >> E22.log 2>&1 && [ ! -s E22.log ] &&
+    [ -f now22$dir/sub/file2 ] && [ -z "$(left ref22$dir/ now22$dir/)" ]
+}
+
+# Versions of rsync which print the changes in a different format are refused
+E23() {
+  local out
+  mkdir -p v; echo 1 > v/file
+  printf '#!/bin/sh\necho "rsync  version 2.6.9  protocol version 29"\n' > old-rsync; chmod +x old-rsync
+  out=$(ruby $RSYNCNOW -r ./old-rsync v/ dst23 2>&1); [ $? = 1 ] && [[ $out == *'3.0.0 or newer'* ]] && [ ! -e dst23 ]
+}
+
+# Batch is synced when the timeout is reached, counting from its first
+# path, even if finder keeps finding paths more often than that
+E24() {
+  local i
+  mkdir -p slow; for i in 1 2 3 4 5 6 7 8; do echo $i > slow/f$i; done
+  cat > slow-finder <<EOF
+#!/bin/sh
+case " \$* " in *" --dry-run "*)
+  rsync "\$@" | while IFS= read -r line; do printf '%s\n' "\$line"; sleep 0.5; done; exit 0
+esac
+exec rsync "\$@"
+EOF
+  chmod +x slow-finder
+  ruby $RSYNCNOW -v -r ./slow-finder -b 100 -t 1.2 slow/ dst24 > E24.log 2>&1 && [ -z "$(left slow/ dst24)" ] &&
+    [ "$(grep -c 'timeout reached' E24.log)" -ge 2 ]
+}
+
 extras="E01:More_files_than_queue_size E02:Nothing_to_do_when_synced E03:Changes_are_synced
   E04:Directory_into_new_DST E05:Verbose_mode E06:Exit_status_of_finder E07:Exit_status_of_syncer
   E08:Help_and_examples E09:No_waiting_when_finder_is_done E10:One_finder_at_a_time
@@ -584,7 +677,8 @@ extras="E01:More_files_than_queue_size E02:Nothing_to_do_when_synced E03:Changes
   E13:More_deletions_than_queue_size E14:Delete_with_sources_in_same_directory
   E15:Delete_keeps_attributes_of_DST E16:Relative_delete_with_sources_in_same_directory
   E17:Relative_with_more_files_than_queue_size E18:Relative_with_more_deletions_than_queue_size
-  E19:Invalid_arguments E20:No_processes_left_when_terminated E21:Unchanged_items_are_not_synced"
+  E19:Invalid_arguments E20:No_processes_left_when_terminated E21:Unchanged_items_are_not_synced
+  E22:Directory_in_root_directory_as_SRC E23:Old_rsync_is_refused E24:Timeout_applies_to_whole_batch"
 
 #######################################################################
 # Run the tests:
@@ -610,11 +704,12 @@ wanted() {
   [ -z "$selected" ] || [[ " $selected " == *" $1 "* ]] || [[ " $selected " == *" $2 "* ]]
 }
 
-for cmd in ruby rsync timeout pgrep; do
+for cmd in ruby rsync pgrep; do
   command -v $cmd > /dev/null || { echo "Command $cmd is required for running the tests" >&2; exit 2; }
 done
 
-export W=$(mktemp -d "${TMPDIR:-/tmp}/rsyncnow-test.XXXXXX") HDN=
+W=${TMPDIR:-/tmp}
+export W=$(mktemp -d "${W%/}/rsyncnow-test.XXXXXX") HDN=
 HD=; DPID=
 cleanup() {
   [ -z "$DPID" ] || { kill $DPID; wait $DPID; } 2> /dev/null
@@ -622,27 +717,54 @@ cleanup() {
   if [ $keep = 1 ]; then echo "Work directory: $W"; else rm -rf "${W:?}"; fi
 }
 trap cleanup EXIT
-mkdir -p $W/m $W/one/sub $W/extra
+mkdir -p $W/m $W/one/sub $W/extra $W/bin
+
+# The rsync to test with is made the first one in PATH, so that it is used
+# by everything (rsyncnow, reference runs of rsync, checks of the results)
+if [ -n "${RSYNCNOW_TEST_RSYNC:-}" ]; then
+  ln -s "$(command -v "$RSYNCNOW_TEST_RSYNC")" $W/bin/rsync || exit 2
+fi
+export PATH=$W/bin:$PATH
+echo "Testing with $(command -v rsync): $(rsync --version | head -n 1)"
+skip=
+if openrsync; then
+  skip=$OPENRSYNC_SKIP
+  echo "Skipping tests$skip(openrsync differs from rsync, see the list in $0)"
+fi
 echo 1 > $W/one/file1; echo 22 > $W/one/sub/file2
 
 # Prints names of the tests from group $1 which should be run
 wanted_from() {
   tests | while IFS='|' read -r n g rest; do
-    [ $g = $1 ] && wanted $n $g && echo $n
+    [[ $skip != *" $n "* ]] && [ $g = $1 ] && wanted $n $g && echo $n
   done
 }
 
 groups=" local extra "
 
-# Group ssh needs ssh to localhost that works without asking anything
+# Group ssh needs ssh to localhost that works without asking anything.
+# Otherwise a stand-in for ssh is used: it ignores the options and the host,
+# and runs the command locally with a shell, in the home directory.
 if [ -n "$(wanted_from ssh)" ]; then
-  if ssh -o BatchMode=yes -o ConnectTimeout=5 localhost 'command -v rsync' > /dev/null 2>&1; then
-    HD=$(mktemp -d "$HOME/rsyncnow-test.XXXXXX"); HDN=$(basename $HD)
-    cp -a $W/one/. $HD/
-    groups="$groups ssh "
-  else
-    echo "Skipping group ssh ('ssh -o BatchMode=yes localhost' doesn't work)"
+  if ! ssh -o BatchMode=yes -o ConnectTimeout=5 localhost 'command -v rsync' > /dev/null 2>&1; then
+    echo "Using a stand-in for ssh ('ssh -o BatchMode=yes localhost' doesn't work)"
+    cat > $W/bin/ssh <<'EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+  case $1 in
+    -[bcDEeFIiJLlmOopQRSWw]) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+cd "$HOME" && exec /bin/sh -c "$*"
+EOF
+    chmod +x $W/bin/ssh
   fi
+  HD=$(mktemp -d "$HOME/rsyncnow-test.XXXXXX"); HDN=$(basename $HD)
+  cp -a $W/one/. $HD/
+  groups="$groups ssh "
 fi
 
 # Group daemon needs rsync daemon
@@ -660,8 +782,10 @@ read only = no
 path = $W/one
 read only = yes
 EOF
-  rsync --daemon --no-detach --config=$W/rsyncd.conf & DPID=$!
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  # (Daemon is started again if it has exited, which happens if the port
+  # was in use until a moment ago)
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+    kill -0 $DPID 2> /dev/null || { rsync --daemon --no-detach --config=$W/rsyncd.conf < /dev/null & DPID=$!; }
     rsync rsync://localhost:$PORT/ > /dev/null 2>&1 && { groups="$groups daemon "; break; }
     sleep 0.2
   done
