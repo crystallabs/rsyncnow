@@ -153,6 +153,7 @@ O13|local|.|a/ b|-- -- -lptgoD -W|
 O14|local|.|a b|-- -a -- -lptgoD|
 O15|local|.|a/ stale|-- -a --size-only|
 O16|local|.|a/ a2 b|-v|
+O17|local|.|a/ b|-- -- -lptgoD --files-from=nosuchlist|
 O09|local|.|a/ a2/ single/ lnk/ odd/ nb|-f 2 -s 2|
 O10|local|.|a a2 single nb|-f 1 -b 1|
 O11|local|.|a/ a2 b|-f 5|
@@ -223,6 +224,13 @@ R21|ssh|.|'localhost:~/{H}/' b||
 R22|ssh|.|'localhost:~/{H}' b||
 R23|ssh|.|'localhost:~/{H}/file1' b/newname||
 R24|ssh|.|localhost:{R}/a localhost:{R}/lnk/ b|-s 2 -b 2|
+R26|ssh|.|'localhost:{R}/a/file*' nb||
+R27|ssh|.|'localhost:{R}/a/file*' stale/file1||
+R28|ssh|.|'localhost:{R}/a/file*' b||
+R29|ssh|.|'localhost:{R}/a/file*' nb/||
+R30|ssh|.|'localhost:{R}/a/s*' nb||
+R31|ssh|.|'localhost:{R}/a/*' nb|-- -a --rsh=ssh --exclude=sub|--exclude=sub
+R32|ssh|.|'localhost:{R}/lnk/[fl]' nb|-- -a --rsh=ssh --exclude=l|--exclude=l
 T01|ssh|.|a/ localhost:{R}/b||
 T02|ssh|.|a localhost:{R}/b||
 T03|ssh|.|a/ localhost:{R}/nb||
@@ -271,6 +279,7 @@ G17|daemon|.|rsync://localhost:$PORT/mod/{P}/a/file1 rsync://localhost:$PORT/mod
 G18|daemon|.|rsync://localhost:$PORT/mod/{P}/a/file1 rsync://localhost:$PORT/mod/{P}/a/sub nb|$DX|
 G19|daemon|.|rsync://localhost:$PORT/mod/{P}/a/sub/file2 rsync://localhost:$PORT/mod/{P}/a2/other b|-R $DX|-R
 Y48|ssh|.|'localhost:{R}/a/*' b|-R|-R
+G20|daemon|.|'rsync://localhost:$PORT/mod/{P}/a/file*' nb|$DX|
 X30|daemon|.|rsync://localhost:$PORT/mod/{P}/a/ del|--delete $DX|--delete
 X31|daemon|.|a/ rsync://localhost:$PORT/mod/{P}/del|--delete $DX|--delete
 X32|daemon|.|rsync://localhost:$PORT/mod/{P}/a named|--delete $DX|--delete
@@ -291,9 +300,9 @@ EOF
 #                     (with rsync and rsyncnow, of the first one)
 #   X30 X32         - Changes of attributes alone aren't found in the files
 #                     from rsync daemon
-#   R10 Y48         - Files which match a remote wildcard cause a warning in
+#   R10 R32 Y48     - Files which match a remote wildcard cause a warning in
 #                     every sync process which doesn't sync them
-OPENRSYNC_SKIP=" O06 O08 O09 T11 X30 X32 R10 Y48 "
+OPENRSYNC_SKIP=" O06 O08 O09 T11 X30 X32 R10 R32 Y48 "
 
 #######################################################################
 # Functions:
@@ -597,7 +606,7 @@ E19() {
   out=$(ruby $RSYNCNOW 2>&1); [ $? = 1 ] && [[ $out == Usage:* ]] || return 1
   out=$(ruby $RSYNCNOW dst19 2>&1); [ $? = 1 ] && [[ $out == Usage:* ]] || return 1
   out=$(ruby $RSYNCNOW --nosuchoption v/ dst19 2>&1); [ $? = 1 ] && [[ $out != *getoptlong* ]] || return 1
-  for o in '-f 0' '-s 0' '-b 0' '-q 0' '-t 0' '-s x'; do
+  for o in '-f 0' '-s 0' '-b 0' '-q 0' '-t 0' '-s x' '-b 5x' '-s 1.5' '-t 1s'; do
     out=$(timeout 10 ruby $RSYNCNOW $o v/ dst19 2>&1); [ $? = 1 ] && [[ $out == *'must be greater than 0' ]] || return 1
   done
   out=$(ruby $RSYNCNOW -r ./nosuchrsync v/ dst19 2>&1); [ $? = 1 ] && [[ $out == "Can't run rsync"* ]] && [ ! -e dst19 ]
@@ -641,7 +650,7 @@ E22() {
   for part in $(echo "${dir#/}" | tr / ' '); do p="$p/$part"; f="$f --include=$p/"; done
   f="$f --include=$dir/*** --exclude=*"
   rsync -a $f $top ref22 > E22.log 2>&1 || return 1
-  (cd / && ruby $RSYNCNOW -t 0.2 $top $dir/../now22 -- -a $f) >> E22.log 2>&1 && [ ! -s E22.log ] &&
+  ruby $RSYNCNOW -t 0.2 $top $dir/../now22 -- -a $f >> E22.log 2>&1 && [ ! -s E22.log ] &&
     [ -f now22$dir/sub/file2 ] && [ -z "$(left ref22$dir/ now22$dir/)" ]
 }
 
@@ -670,6 +679,48 @@ EOF
     [ "$(grep -c 'timeout reached' E24.log)" -ge 2 ]
 }
 
+# Runs rsyncnow with the arguments, using a wrapper for rsync which makes
+# syncing and deleting slower. It logs when each process which syncs (s) or
+# deletes (d) files starts (+) and ends (-).
+slow_syncers() {
+  cat > slow-syncers <<EOF
+#!/bin/sh
+case " \$* " in
+  *" --dry-run "*) exec rsync "\$@" ;;
+  *" --delete "*) kind=d ;;
+  *" --files-from=- "*|*" --include-from=- "*) kind=s ;;
+  *) exec rsync "\$@" ;;
+esac
+echo \$kind+ >> $PWD/syncers.log; sleep 1; rsync "\$@"; rc=\$?; echo \$kind- >> $PWD/syncers.log; exit \$rc
+EOF
+  chmod +x slow-syncers; rm -f syncers.log
+  ruby $RSYNCNOW -t 0.2 -r ./slow-syncers "$@"
+}
+
+# All syncers run at the same time, but if DST doesn't exist, only after the
+# first one is done (because it creates DST)
+E25() {
+  local i
+  mkdir -p par dst25; for i in 1 2 3 4 5; do echo $i > par/f$i; done
+  slow_syncers -s 5 -b 1 par/ dst25 > E25.log 2>&1 && [ -z "$(left par/ dst25)" ] &&
+    [ "$(echo $(cat syncers.log))" = "s+ s+ s+ s+ s+ s- s- s- s- s-" ] || return 1
+  slow_syncers -s 5 -b 1 par/ new25 >> E25.log 2>&1 && [ -z "$(left par/ new25)" ] &&
+    [ "$(echo $(cat syncers.log))" = "s+ s- s+ s+ s+ s+ s- s- s- s-" ]
+}
+
+# Files which replace directories, while the contents of those directories
+# are being deleted. Openrsync can't do both at the same time.
+E26() {
+  local i
+  for i in 1 2 3 4 5 6; do
+    mkdir -p rep26/r$i/f2d dst26/r$i/d2f/inner
+    echo f > rep26/r$i/d2f; echo x > rep26/r$i/f2d/x
+    echo y > dst26/r$i/d2f/inner/y; echo z > dst26/r$i/f2d; echo g > dst26/r$i/gone
+  done
+  slow_syncers --delete -s 2 -b 6 rep26/ dst26 > E26.log 2>&1 && [ ! -s E26.log ] && [ -z "$(left rep26/ dst26)" ] || return 1
+  ! openrsync || awk '/s\+/ {s++} /s-/ {s--} /d\+/ {d++} /d-/ {d--} s> 0 && d> 0 {bad= 1} END {exit bad}' syncers.log
+}
+
 extras="E01:More_files_than_queue_size E02:Nothing_to_do_when_synced E03:Changes_are_synced
   E04:Directory_into_new_DST E05:Verbose_mode E06:Exit_status_of_finder E07:Exit_status_of_syncer
   E08:Help_and_examples E09:No_waiting_when_finder_is_done E10:One_finder_at_a_time
@@ -678,7 +729,8 @@ extras="E01:More_files_than_queue_size E02:Nothing_to_do_when_synced E03:Changes
   E15:Delete_keeps_attributes_of_DST E16:Relative_delete_with_sources_in_same_directory
   E17:Relative_with_more_files_than_queue_size E18:Relative_with_more_deletions_than_queue_size
   E19:Invalid_arguments E20:No_processes_left_when_terminated E21:Unchanged_items_are_not_synced
-  E22:Directory_in_root_directory_as_SRC E23:Old_rsync_is_refused E24:Timeout_applies_to_whole_batch"
+  E22:Directory_in_root_directory_as_SRC E23:Old_rsync_is_refused E24:Timeout_applies_to_whole_batch
+  E25:Syncers_run_at_the_same_time E26:Files_replace_directories_while_deleting"
 
 #######################################################################
 # Run the tests:
