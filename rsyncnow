@@ -110,6 +110,11 @@ $C= {
 $mutex= Mutex.new
 $first= Mutex.new
 
+# Number of rsync processes of each kind which are currently running (used
+# only when they have to take turns)
+$running= { sync: 0, delete: 0 }
+$turn= ConditionVariable.new
+
 # An exception in any thread ends the program, as otherwise the other
 # threads could be left waiting for that thread forever
 Thread.abort_on_exception= true
@@ -160,9 +165,10 @@ begin
   opts.each do |opt, arg|
     case opt
     when '--finders', '--syncers', '--batchsize', '--queuesize'
-      $C[opt[2..].to_sym]= arg.to_i
+      # (Anything that isn't a number is refused later, same as 0)
+      $C[opt[2..].to_sym]= Integer(arg, 10, exception: false)|| 0
     when '--timeout'
-      $C[opt[2..].to_sym]= arg.to_f
+      $C[opt[2..].to_sym]= Float(arg, exception: false)|| 0
     when '--rsync'
       $C[:rsync]= arg
     when '--delete'
@@ -229,7 +235,7 @@ if !$C[:finders] or $C[:finders]> $C[:sources].size
 end
 
 %i/finders syncers batchsize queuesize timeout/.each do |name|
-  abort "Value of option --#{name} must be greater than 0" unless $C[name]> 0
+  abort "Value of option --#{name} must be a number, and must be greater than 0" unless $C[name]> 0
 end
 
 version= begin
@@ -274,10 +280,7 @@ def without_files_from options
 end
 
 # Syncers always read the paths to sync from STDIN, separated with "\0"
-unless $C[:sync_options].any? {|a| a.start_with? '--files-from' }
-  $C[:sync_options].push '--files-from=-'
-end
-$C[:sync_options].push '--from0'
+$C[:sync_options]= without_files_from($C[:sync_options])+ ['--files-from=-', '--from0']
 
 if $C[:verbose]
   $C[:sync_options].unshift '-v'
@@ -434,7 +437,7 @@ def parse_line l
 end
 
 # Returns rsync filter rules for syncing the path (a directory if it ends
-# with "/"), or for deleting it from DST. Rules are separated with "\0".
+# with "/"), or for deleting it from DST.
 # The path itself needs to be included (rule "+"; with its contents if a
 # directory is deleted), and so do its parent directories, so that rsync
 # looks into them. As everything else is excluded, nothing else can get
@@ -463,7 +466,7 @@ def filter_rules path, delete= false, specified= nil
   if specified
     rules<< (specified.start_with?('~/') ? pattern.(specified[2..], '', '**/') : pattern.(specified, ''))
   end
-  rules.uniq.join "\0"
+  rules
 end
 
 # Returns the current time in seconds, which isn't affected by changes of
@@ -481,10 +484,29 @@ def check status
   }
 end
 
-# Runs rsync process and waits for it to finish
-def run cmdline
-  pid= spawn *cmdline
+# Runs rsync process and waits for it to finish. If items (paths or filter
+# rules) are specified, rsync gets them on STDIN, separated with "\0".
+def run cmdline, items= nil
+  if items
+    read_io, write_io= IO.pipe
+    # (Unbuffered, so that only writing can fail if rsync has exited)
+    write_io.sync= true
+  end
+  pid= spawn *cmdline, **(items ? {in: read_io} : {})
   $children[pid]= true
+  if items
+    read_io.close
+    begin
+      # Rules for paths in the same directory have the rules for their parent
+      # directories in common, and rsync checks every file against all rules.
+      # (Openrsync ignores the last item if it doesn't end with "\0")
+      write_io.write items.flatten.uniq.join("\0")+ "\0"
+    rescue Errno::EPIPE
+      # Rsync has exited without reading the items; its exit status tells why
+    ensure
+      write_io.close
+    end
+  end
   Process.wait pid
   $children.delete pid
   check $?
@@ -499,13 +521,36 @@ end
 
 # Runs the block. The first run is done alone, because rsync may then need
 # to create DST, and multiple rsync processes can't do that at the same time.
+# Those which have been waiting for the first one then all run together.
 def first_alone
-  if $C[:runtime][:synced]
-    yield
-  else
+  unless $C[:runtime][:synced]
     $first.synchronize {
-      yield
-      $C[:runtime][:synced]= true
+      unless $C[:runtime][:synced]
+        yield
+        $C[:runtime][:synced]= true
+        return
+      end
+    }
+  end
+  yield
+end
+
+# Runs the block, but with openrsync never while files are both synced and
+# deleted. Openrsync fails if a directory which it is deleting (or replacing
+# with a file) is at the same time deleted by another process.
+def take_turn kind
+  return yield unless $C[:openrsync] and $C[:delete]
+  other= kind== :sync ? :delete : :sync
+  $mutex.synchronize {
+    $turn.wait $mutex while $running[other]> 0
+    $running[kind]+= 1
+  }
+  begin
+    yield
+  ensure
+    $mutex.synchronize {
+      $running[kind]-= 1
+      $turn.broadcast
     }
   end
 end
@@ -529,6 +574,13 @@ class Finder
       else
         specified= name ? specified.rpartition('/')[0, 2].join : nil
       end
+      # If SRC is a remote wildcard which matches only one file, DST can also
+      # be the new name of that file. So if a file is found first, it is not
+      # synced until something else is found, or until finder is done.
+      wildcard= (name=~ /[*?\[]/n and source_path(source)!= source.b and
+        $C[:sources].size== 1 and !$C[:relative])
+      found= 0
+      single= nil
       cmdline= [cmd, args, $C[:find_options_always], source, dest].flatten
       v "Starting finder: %s" % [cmdline]
       $C[:syncers].times do |i|
@@ -536,16 +588,16 @@ class Finder
           if $C[:openrsync]
             # Openrsync doesn't sync everything if --files-from is used (e.g.
             # attributes of directories). So its syncers get filter rules.
-            Syncer.new queue, $C[:rsync], $C[:filter_options], source, dir_dest(dest)
+            Syncer.new :sync, queue, $C[:rsync], $C[:filter_options], source, dir_dest(dest)
           else
-            Syncer.new queue, $C[:rsync], $C[:sync_options], root, dir_dest(dest)
+            Syncer.new :sync, queue, $C[:rsync], $C[:sync_options], root, dir_dest(dest)
           end
         }
       end
       if $C[:delete]
         # Paths to delete have a separate queue, and a syncer which deletes them
         queues<< deletes= SizedQueue.new($C[:queuesize])
-        threads<< Thread.new { Syncer.new deletes, $C[:rsync], $C[:delete_options], source, dest }
+        threads<< Thread.new { Syncer.new :delete, deletes, $C[:rsync], $C[:delete_options], source, dest }
       end
 
       Open3.popen2(*cmdline) {|i,o,t|
@@ -564,48 +616,73 @@ class Finder
           end
         }
 
-        o.each_line do |l|
-          type, path= parse_line l
-
-          # Anything found by finder means that DST is going to change
-          $C[:runtime][:changed]= true if type
-
-          if path
-            if type== '*'
-              push.(deletes, filter_rules(path, true)) if deletes
-            elsif type!= 'd' and path== name and $C[:sources].size== 1 and !$C[:relative]
-              # A single file is synced by running rsync on it directly,
-              # because in that case DST can also be the new name of the file
-              direct= [cmd, $C[:base_options], source, dest].flatten
-              v "Running syncer for a single file: %s" % [direct]
-              first_alone { run direct }
-            elsif $C[:openrsync]
-              if $C[:relative]
-                # In relative mode finder also prints the parent directories
-                # of SRC. Then SRC is included as well, because openrsync
-                # warns if SRC is a file which is excluded.
-                if path== name or name.start_with? path+ '/'
-                  push.(queue, filter_rules(name, false, specified))
-                elsif type!= 'd' and specified=~ %r{\A[/~]}n and name=~ /[*?\[]/n
-                  # (This can be one of the files of SRC which is a remote
-                  # wildcard. Such files are specified with absolute paths.)
-                  push.(queue, filter_rules(path, false, '/'+ path))
-                else
-                  push.(queue, filter_rules(type== 'd' ? path+ '/' : path))
-                end
-              elsif type!= 'd' and specified and !path.include? '/'
-                # (This can be SRC itself, or one of the files of SRC which
-                # is a remote wildcard)
-                push.(queue, filter_rules(path, false, specified+ path))
+        # Gives a path to syncers
+        sync= lambda {|type, path|
+          if $C[:openrsync]
+            if $C[:relative]
+              # In relative mode finder also prints the parent directories
+              # of SRC. Then SRC is included as well, because openrsync
+              # warns if SRC is a file which is excluded.
+              if path== name or name.start_with? path+ '/'
+                push.(queue, filter_rules(name, false, specified))
+              elsif type!= 'd' and specified=~ %r{\A[/~]}n and name=~ /[*?\[]/n
+                # (This can be one of the files of SRC which is a remote
+                # wildcard. Such files are specified with absolute paths.)
+                push.(queue, filter_rules(path, false, '/'+ path))
               else
                 push.(queue, filter_rules(type== 'd' ? path+ '/' : path))
               end
+            elsif type!= 'd' and specified and !path.include? '/'
+              # (This can be SRC itself, or one of the files of SRC which
+              # is a remote wildcard)
+              push.(queue, filter_rules(path, false, specified+ path))
             else
-              # Rsync ignores the paths which start with "#" or ";" (as comments)
-              path= './'+ path if prefix.empty? and path=~ /\A[#;]/n
-              push.(queue, prefix+ path)
+              push.(queue, filter_rules(type== 'd' ? path+ '/' : path))
             end
+          else
+            # Rsync ignores the paths which start with "#" or ";" (as comments)
+            path= './'+ path if prefix.empty? and path=~ /\A[#;]/n
+            push.(queue, prefix+ path)
           end
+        }
+
+        o.each_line do |l|
+          type, path= parse_line l
+          next unless type
+
+          # Anything found by finder means that DST is going to change
+          $C[:runtime][:changed]= true
+          found+= 1
+
+          if single
+            sync.(*single)
+            single= nil
+          end
+
+          if !path
+            next
+          elsif type== '*'
+            push.(deletes, filter_rules(path, true)) if deletes
+          elsif type!= 'd' and path== name and $C[:sources].size== 1 and !$C[:relative]
+            # A single file is synced by running rsync on it directly,
+            # because in that case DST can also be the new name of the file
+            direct= [cmd, $C[:base_options], source, dest].flatten
+            v "Running syncer for a single file: %s" % [direct]
+            first_alone { run direct }
+          elsif wildcard and found== 1 and type!= 'd' and !path.include? '/'
+            single= [type, path]
+          else
+            sync.(type, path)
+          end
+        end
+
+        if single
+          # (Wildcard can also match files which finder was told to ignore, so
+          # rsync is told to sync only this one)
+          path= single.last
+          direct= [cmd, $C[:filter_options], source, dest].flatten
+          v "Running syncer for a single file: %s" % [direct]
+          first_alone { run direct, filter_rules(path, false, $C[:openrsync] ? specified+ path : nil) }
         end
         $children.delete t.pid
         check t.value
@@ -619,7 +696,7 @@ class Finder
 end
 
 class Syncer
-  def initialize queue, cmd, args, source, dest
+  def initialize kind, queue, cmd, args, source, dest
     cmdline= [cmd, args, source, dest].flatten
     v "Starting syncer: %s" % [cmdline]
 
@@ -647,25 +724,7 @@ class Syncer
         if list.size== $C[:batchsize]
           v 'Finder batch size reached for %s; running syncer with a batch of %d paths' % [source, $C[:batchsize]]
         end
-        first_alone do
-          read_io, write_io= IO.pipe
-          # (Unbuffered, so that only writing can fail if rsync has exited)
-          write_io.sync= true
-          child= spawn *cmdline, in: read_io
-          $children[child]= true
-          read_io.close
-          begin
-            # (Openrsync ignores the last item if it doesn't end with "\0")
-            write_io.write list.join("\0")+ "\0"
-          rescue Errno::EPIPE
-            # Rsync has exited without reading the paths; its exit status tells why
-          ensure
-            write_io.close
-          end
-          Process.wait child
-          $children.delete child
-          check $?
-        end
+        first_alone { take_turn(kind) { run cmdline, list } }
       end
     end
 
@@ -699,6 +758,12 @@ if $C[:delete] and $C[:sources].size> 1
     abort 'Option --delete can be used with multiple SRC paths only if they are synced into different directories in DST'+
       ($C[:relative] ? '' : ' (which is not the case if SRC ends with "/")')
   end
+end
+
+# If DST already exists, syncers don't need to wait for the first one to
+# create it. (That is known only if DST is local.)
+if source_path($C[:destination])== $C[:destination].b and File.directory? $C[:destination]
+  $C[:runtime][:synced]= true
 end
 
 sources= Queue.new

@@ -187,6 +187,9 @@ contain the files of its batch. So syncing is slower than with rsync if those
 directories have a huge number of files.
 - Default options are `-a --rsh=ssh` for finders and `-lptgoD --rsh=ssh` for syncers,
 because openrsync doesn't understand `-e=ssh`.
+- With option `--delete`, files are never synced and deleted at the same time (syncers
+and the process which deletes files take turns), because openrsync fails if a directory
+which it is deleting gets deleted by another process.
 
 Known differences from openrsync itself:
 
